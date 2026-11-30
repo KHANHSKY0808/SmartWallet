@@ -308,9 +308,92 @@ public class AdminRbacTests : IDisposable
 
     private sealed class FakeRevocationStore : ISessionRevocationStore
     {
-        public Task SetLockedAsync(Guid userId, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task ClearLockedAsync(Guid userId, CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task SetValidAfterNowAsync(Guid userId, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public bool ThrowOnWrite { get; set; }
+        public Task SetLockedAsync(Guid userId, CancellationToken cancellationToken = default)
+            => ThrowOnWrite ? throw new InvalidOperationException("Simulated Redis write failure after commit") : Task.CompletedTask;
+        public Task ClearLockedAsync(Guid userId, CancellationToken cancellationToken = default)
+            => ThrowOnWrite ? throw new InvalidOperationException("Simulated Redis write failure after commit") : Task.CompletedTask;
+        public Task SetValidAfterNowAsync(Guid userId, CancellationToken cancellationToken = default)
+            => ThrowOnWrite ? throw new InvalidOperationException("Simulated Redis write failure after commit") : Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task Test_N57_AdminLockUser_RedisThrowsAfterCommit_OutboxUserLockedStillPersisted()
+    {
+        var cfg = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Seed:Admin:Email"] = "n57admin@qa.local",
+                ["Seed:Admin:Password"] = "QaAdmin@12345"
+            })
+            .Build();
+        await DbInitializer.InitializeAsync(_context, NullLogger.Instance, cfg, _hasher);
+
+        var admin = await _context.Users.FirstAsync(u => u.Email == "n57admin@qa.local");
+        var target = new User
+        {
+            Id = Guid.NewGuid(),
+            Email = "n57victim@qa.local",
+            PasswordHash = _hasher.HashPassword("Pass@12345"),
+            Status = UserStatus.Active
+        };
+        target.UserRoles.Add(new UserRole { UserId = target.Id, RoleId = 2 });
+        _context.Users.Add(target);
+        await _context.SaveChangesAsync();
+
+        var rev = new FakeRevocationStore { ThrowOnWrite = true };
+        var outboxPublisher = new OutboxEventPublisher<IdentityDbContext>(_context);
+        var ctrl = new AdminUsersController(_context, rev, NullLogger<AdminUsersController>.Instance, outboxPublisher)
+        {
+            ControllerContext = new ControllerContext
+            {
+                HttpContext = new DefaultHttpContext
+                {
+                    User = new ClaimsPrincipal(new ClaimsIdentity([
+                        new Claim(ClaimTypes.NameIdentifier, admin.Id.ToString()),
+                        new Claim(ClaimTypes.Role, "Admin")
+                    ], "test"))
+                }
+            }
+        };
+
+        // 1. Redis ném lỗi SAU khi DB + Outbox đã commit -> Outbox UserLocked vẫn tồn tại
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            ctrl.LockUser(target.Id, new LockUserRequest("Vi phạm D72/N57")));
+
+        _context.ChangeTracker.Clear();
+        var reloaded = await _context.Users.AsNoTracking().FirstAsync(u => u.Id == target.Id);
+        Assert.Equal(UserStatus.Locked, reloaded.Status);
+        var outboxMsg = await _context.OutboxMessages.SingleAsync();
+        Assert.Equal("identity.user_locked", outboxMsg.RoutingKey);
+        Assert.Equal("UserLockedEvent", outboxMsg.Type);
+        Assert.Null(outboxMsg.SentAt);
+
+        // 2. Nếu publisher ném lỗi trước commit -> rollback sạch User (không lưu half-state)
+        var target2 = new User
+        {
+            Id = Guid.NewGuid(),
+            Email = "n57rollback@qa.local",
+            PasswordHash = _hasher.HashPassword("Pass@12345"),
+            Status = UserStatus.Active
+        };
+        _context.Users.Add(target2);
+        await _context.SaveChangesAsync();
+
+        var failCtrl = new AdminUsersController(
+            _context,
+            new FakeRevocationStore(),
+            NullLogger<AdminUsersController>.Instance,
+            new ToggleableEventPublisher { ShouldThrow = true })
+        {
+            ControllerContext = ctrl.ControllerContext
+        };
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            failCtrl.LockUser(target2.Id, new LockUserRequest("Rollback test")));
+
+        _context.ChangeTracker.Clear();
+        var rolledBack = await _context.Users.AsNoTracking().FirstAsync(u => u.Id == target2.Id);
+        Assert.Equal(UserStatus.Active, rolledBack.Status);
     }
 
     private sealed class ToggleableEventPublisher : IEventPublisher

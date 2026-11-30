@@ -153,18 +153,15 @@ public class AdminUsersController : ControllerBase
             rt.IsRevoked = true;
         }
 
-        await _context.SaveChangesAsync();
-
-        // D64: Ghi auth:locked và auth:valid-after vào Redis
-        await _revocationStore.SetLockedAsync(user.Id);
-
-        // D63: Phát UserLockedEvent để AuditService ghi nhận
-        await TryPublishAuditAsync(new UserLockedEvent
+        await CommitWithOutboxAsync(new UserLockedEvent
         {
             UserId = user.Id,
             ActorUserId = actorId,
             Reason = user.LockReason
         }, "identity.user_locked");
+
+        // D64 / N57: Ghi Redis sau khi DB + Outbox đã commit atomically
+        await _revocationStore.SetLockedAsync(user.Id);
 
         return Ok(new { message = "Đã khóa tài khoản thành công.", userId = user.Id, status = user.Status.ToString() });
     }
@@ -188,17 +185,14 @@ public class AdminUsersController : ControllerBase
         user.FailedLoginAttempts = 0;
         user.UpdatedAt = DateTime.UtcNow;
 
-        await _context.SaveChangesAsync();
-
-        // D64: Xóa auth:locked, GIỮ auth:valid-after để token cũ trước khi khóa vẫn bị từ chối
-        await _revocationStore.ClearLockedAsync(user.Id);
-
-        // D63: Phát UserUnlockedEvent để AuditService ghi nhận
-        await TryPublishAuditAsync(new UserUnlockedEvent
+        await CommitWithOutboxAsync(new UserUnlockedEvent
         {
             UserId = user.Id,
             ActorUserId = actorId
         }, "identity.user_unlocked");
+
+        // D64 / N57: Xóa auth:locked sau khi DB + Outbox đã commit atomically, GIỮ auth:valid-after để token cũ vẫn bị 401
+        await _revocationStore.ClearLockedAsync(user.Id);
 
         return Ok(new { message = "Đã mở khóa tài khoản thành công.", userId = user.Id, status = user.Status.ToString() });
     }
@@ -296,17 +290,15 @@ public class AdminUsersController : ControllerBase
         }
 
         user.UpdatedAt = DateTime.UtcNow;
-        await _context.SaveChangesAsync();
-
-        await _revocationStore.SetValidAfterNowAsync(user.Id);
-
         var roleNames = matchedRoles.Select(r => r.Name).ToList();
-        await TryPublishAuditAsync(new UserRolesChangedEvent
+        await CommitWithOutboxAsync(new UserRolesChangedEvent
         {
             UserId = user.Id,
             ActorUserId = GetCurrentUserId(),
             Roles = roleNames
         }, "identity.user_roles_changed");
+
+        await _revocationStore.SetValidAfterNowAsync(user.Id);
 
         return Ok(new { userId = user.Id, roles = roleNames });
     }
@@ -317,16 +309,14 @@ public class AdminUsersController : ControllerBase
         return Guid.TryParse(str, out var g) ? g : Guid.Empty;
     }
 
-    private async Task TryPublishAuditAsync<TEvent>(TEvent @event, string routingKey) where TEvent : IntegrationEvent
+    private async Task CommitWithOutboxAsync<TEvent>(TEvent @event, string routingKey) where TEvent : IntegrationEvent
     {
-        if (_eventPublisher == null) return;
-        try
+        await using var tx = await _context.Database.BeginTransactionAsync();
+        await _context.SaveChangesAsync();
+        if (_eventPublisher != null)
         {
             await _eventPublisher.PublishAsync(@event, routingKey);
         }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Không thể phát audit event {EventType}", @event.EventType);
-        }
+        await tx.CommitAsync();
     }
 }

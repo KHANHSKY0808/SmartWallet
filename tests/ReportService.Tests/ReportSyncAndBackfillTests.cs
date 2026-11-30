@@ -1,8 +1,10 @@
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -203,7 +205,9 @@ public class ReportSyncAndBackfillTests : IDisposable
         try
         {
             var services = new ServiceCollection();
-            services.AddDbContext<ReportDbContext>(o => o.UseSqlite($"Data Source={tempDb};Cache=Shared"));
+            services.AddDbContext<ReportDbContext>(o =>
+                o.UseSqlite($"Data Source={tempDb};Cache=Shared")
+                 .AddInterceptors(new TestSqlitePragmaInterceptor()));
             using var sp = services.BuildServiceProvider();
             using (var scope = sp.CreateScope())
             {
@@ -266,6 +270,23 @@ public class ReportSyncAndBackfillTests : IDisposable
                 var p = tempDb + suffix;
                 if (File.Exists(p)) File.Delete(p);
             }
+        }
+    }
+
+    private sealed class TestSqlitePragmaInterceptor : DbConnectionInterceptor
+    {
+        public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
+        {
+            using var cmd = connection.CreateCommand();
+            cmd.CommandText = "PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;";
+            cmd.ExecuteNonQuery();
+        }
+
+        public override async Task ConnectionOpenedAsync(DbConnection connection, ConnectionEndEventData eventData, CancellationToken cancellationToken = default)
+        {
+            await using var cmd = connection.CreateCommand();
+            cmd.CommandText = "PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;";
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
         }
     }
 }
